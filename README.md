@@ -2,6 +2,10 @@
 
 > Industry-grade Next.js, TypeScript, Tailwind CSS, and Generative AI SaaS platform featuring live revenue intelligence, customer health scoring, backend-enforced RBAC, streaming AI Copilot, automated testing, and CI/CD.
 
+- **Live Application:** [https://pulseiq-saas-dashboard.vercel.app/](https://pulseiq-saas-dashboard.vercel.app/)
+- **GitHub Repository:** [https://github.com/LIKITH-AFK/pulseiq-saas-dashboard](https://github.com/LIKITH-AFK/pulseiq-saas-dashboard)
+- **CI/CD Actions:** [Workflow Runs](https://github.com/LIKITH-AFK/pulseiq-saas-dashboard/actions)
+
 ---
 
 ## 1. Project Overview & Target Users

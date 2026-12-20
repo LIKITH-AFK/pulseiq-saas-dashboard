@@ -46,13 +46,14 @@ describe("UI & Feature Components", () => {
     expect(screen.getByText("+8.4%")).toBeInTheDocument();
   });
 
-  it("renders Markdown tables safely and escapes script injection", () => {
+  it("renders Markdown tables and horizontal rules safely and escapes script injection", () => {
     render(
       <SafeMarkdown
-        content={`### Summary\n\n<script>alert('xss')</script>\n\n| Account | MRR |\n| :--- | ---: |\n| Northstar | $14,800 |`}
+        content={`### Summary\n\n---\n\n<script>alert('xss')</script>\n\n| Account | MRR |\n| :--- | ---: |\n| Northstar | $14,800 |`}
       />
     );
     expect(screen.getByText("Summary")).toBeInTheDocument();
+    expect(screen.getByRole("separator")).toBeInTheDocument();
     expect(screen.getByText("Northstar")).toBeInTheDocument();
     expect(screen.getByText("$14,800")).toBeInTheDocument();
     // Script tag is rendered as harmless literal text, never an HTML <script> node

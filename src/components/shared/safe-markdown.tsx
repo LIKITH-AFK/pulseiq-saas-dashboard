@@ -59,6 +59,13 @@ export function SafeMarkdown({ content }: { content: string }) {
       continue;
     }
 
+    // Horizontal rule
+    if (/^(-{3,}|\*{3,}|_{3,})$/.test(trimmed)) {
+      blocks.push(<hr key={`hr-${i}`} className="my-3 border-border" />);
+      i++;
+      continue;
+    }
+
     // Table block
     if (
       trimmed.startsWith("|") &&
