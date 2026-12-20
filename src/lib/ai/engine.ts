@@ -9,6 +9,61 @@ export interface ChatTurn {
 
 export type AiProviderId = "openai" | "gemini" | "demo";
 
+// Cache auto-discovered Gemini model so we only call ListModels once per cold start
+let cachedGeminiModel: string | null = null;
+
+async function resolveAvailableGeminiModels(apiKey: string): Promise<string[]> {
+  const candidates: string[] = [];
+  if (process.env.GEMINI_MODEL) candidates.push(process.env.GEMINI_MODEL.trim());
+  if (cachedGeminiModel) candidates.push(cachedGeminiModel);
+  candidates.push("gemini-flash-latest", "gemini-2.5-flash");
+
+  // Also query ListModels to auto-discover whatever active Flash model this key supports
+  try {
+    const res = await fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(apiKey)}&pageSize=100`
+    );
+    if (res.ok) {
+      const data = (await res.json()) as {
+        models?: Array<{ name?: string; supportedGenerationMethods?: string[] }>;
+      };
+      const eligible = (data.models ?? [])
+        .filter((m) => m.name && m.supportedGenerationMethods?.includes("generateContent"))
+        .map((m) => m.name!.replace(/^models\//, ""))
+        .filter(
+          (name) =>
+            name.includes("gemini") &&
+            !name.includes("embedding") &&
+            !name.includes("imagen") &&
+            !name.includes("veo") &&
+            !name.includes("tts") &&
+            !name.includes("audio") &&
+            !name.includes("robotics")
+        );
+
+      // Prefer newest flash / flash-lite models first (higher free-tier quota & faster streaming)
+      eligible.sort((a, b) => {
+        const score = (n: string) => {
+          let s = 0;
+          if (n.includes("flash")) s += 100;
+          if (n.includes("lite")) s += 10;
+          if (!n.includes("preview") && !n.includes("exp")) s += 20;
+          const ver = n.match(/gemini-(\d+(?:\.\d+)?)/);
+          if (ver) s += parseFloat(ver[1]) * 5;
+          return s;
+        };
+        return score(b) - score(a);
+      });
+
+      candidates.push(...eligible.slice(0, 6));
+    }
+  } catch {
+    // Ignore discovery failure; fall back to static candidates
+  }
+
+  return Array.from(new Set(candidates.filter(Boolean)));
+}
+
 export function detectAiProvider(): { id: AiProviderId; label: string } {
   if (process.env.OPENAI_API_KEY) {
     return {
@@ -19,7 +74,7 @@ export function detectAiProvider(): { id: AiProviderId; label: string } {
   if (process.env.GEMINI_API_KEY) {
     return {
       id: "gemini",
-      label: `Gemini · ${process.env.GEMINI_MODEL || "gemini-2.5-flash"}`,
+      label: `Gemini · ${process.env.GEMINI_MODEL || cachedGeminiModel || "gemini-flash-latest"}`,
     };
   }
   return {
@@ -252,59 +307,80 @@ async function streamFromGemini(
   systemPrompt: string,
   messages: ChatTurn[],
   signal?: AbortSignal
-): Promise<boolean> {
+): Promise<string | null> {
   const apiKey = process.env.GEMINI_API_KEY;
-  if (!apiKey) return false;
-  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`;
+  if (!apiKey) return null;
 
   const contents = messages.map((m) => ({
     role: m.role === "assistant" ? "model" : "user",
     parts: [{ text: m.content }],
   }));
 
-  const response = await fetch(url, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: systemPrompt }] },
-      contents,
-      generationConfig: { temperature: 0.3 },
-    }),
-    signal,
-  });
+  const models = await resolveAvailableGeminiModels(apiKey);
+  let lastStatus = 404;
 
-  if (!response.ok || !response.body) {
-    throw new Error(`Gemini API error (${response.status})`);
-  }
+  for (const model of models) {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${encodeURIComponent(apiKey)}`;
+    const response = await fetch(url, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        contents,
+        generationConfig: { temperature: 0.3 },
+      }),
+      signal,
+    });
 
-  const reader = response.body.getReader();
-  const decoder = new TextDecoder();
-  let buffer = "";
+    if (response.status === 404 || response.status === 400) {
+      lastStatus = response.status;
+      continue; // Try next discovered model
+    }
 
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-    const lines = buffer.split("\n");
-    buffer = lines.pop() ?? "";
-    for (const line of lines) {
-      const trimmed = line.trim();
-      if (!trimmed.startsWith("data:")) continue;
-      try {
-        const json = JSON.parse(trimmed.slice(5).trim()) as {
-          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
-        };
-        const text = json.candidates?.[0]?.content?.parts?.[0]?.text;
-        if (text) {
-          controller.enqueue(encodeSseEvent("token", { content: text }));
+    if (!response.ok || !response.body) {
+      lastStatus = response.status;
+      throw new Error(`Gemini API error (${response.status})`);
+    }
+
+    cachedGeminiModel = model;
+    const activeLabel = `Gemini · ${model}`;
+    controller.enqueue(
+      encodeSseEvent("meta", {
+        provider: "gemini",
+        label: activeLabel,
+      })
+    );
+
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = "";
+
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      const lines = buffer.split("\n");
+      buffer = lines.pop() ?? "";
+      for (const line of lines) {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith("data:")) continue;
+        try {
+          const json = JSON.parse(trimmed.slice(5).trim()) as {
+            candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+          };
+          const text = json.candidates?.[0]?.content?.parts?.[0]?.text;
+          if (text) {
+            controller.enqueue(encodeSseEvent("token", { content: text }));
+          }
+        } catch {
+          // Ignore partial chunk JSON errors
         }
-      } catch {
-        // Ignore partial chunk JSON errors
       }
     }
+    return activeLabel;
   }
-  return true;
+
+  throw new Error(`Gemini API error (${lastStatus} — no compatible model found for this key)`);
 }
 
 export function createAiChatStream(options: {
@@ -340,7 +416,11 @@ export function createAiChatStream(options: {
         if (provider.id === "openai") {
           streamedLive = await streamFromOpenAi(controller, systemPrompt, messages, signal);
         } else if (provider.id === "gemini") {
-          streamedLive = await streamFromGemini(controller, systemPrompt, messages, signal);
+          const resolvedLabel = await streamFromGemini(controller, systemPrompt, messages, signal);
+          if (resolvedLabel) {
+            streamedLive = true;
+            activeLabel = resolvedLabel;
+          }
         }
       } catch (err) {
         const reason = err instanceof Error ? err.message : "Upstream AI provider unavailable";
@@ -428,20 +508,23 @@ export async function generateExecutiveInsight(options: {
 
   if (provider.id === "gemini" && process.env.GEMINI_API_KEY) {
     try {
-      const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${process.env.GEMINI_API_KEY}`;
-      const res = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          contents: [{ role: "user", parts: [{ text: buildExecutiveInsightPrompt(context) }] }],
-          generationConfig: {
-            temperature: 0.25,
-            responseMimeType: "application/json",
-          },
-        }),
-      });
-      if (res.ok) {
+      const apiKey = process.env.GEMINI_API_KEY;
+      const models = await resolveAvailableGeminiModels(apiKey);
+      for (const model of models) {
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+        const res = await fetch(url, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [{ role: "user", parts: [{ text: buildExecutiveInsightPrompt(context) }] }],
+            generationConfig: {
+              temperature: 0.25,
+              responseMimeType: "application/json",
+            },
+          }),
+        });
+        if (res.status === 404 || res.status === 400) continue;
+        if (!res.ok) break;
         const data = (await res.json()) as {
           candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
         };
@@ -449,10 +532,11 @@ export async function generateExecutiveInsight(options: {
         if (raw) {
           const parsed = JSON.parse(raw) as { headline?: string; bullets?: string[] };
           if (parsed.headline && Array.isArray(parsed.bullets) && parsed.bullets.length > 0) {
+            cachedGeminiModel = model;
             return {
               headline: parsed.headline,
               bullets: parsed.bullets.slice(0, 3),
-              provider: provider.label,
+              provider: `Gemini · ${model}`,
               generatedAt: new Date().toISOString(),
             };
           }

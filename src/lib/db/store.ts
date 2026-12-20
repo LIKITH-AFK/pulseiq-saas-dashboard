@@ -608,7 +608,7 @@ export function getActiveAiProviderLabel(): string {
     return `OpenAI (${process.env.OPENAI_MODEL || "gpt-4o-mini"})`;
   }
   if (process.env.GEMINI_API_KEY) {
-    return `Gemini (${process.env.GEMINI_MODEL || "gemini-2.5-flash"})`;
+    return `Gemini (${process.env.GEMINI_MODEL || "auto-discovered flash"})`;
   }
   return "Demo Engine (Data-Grounded)";
 }
