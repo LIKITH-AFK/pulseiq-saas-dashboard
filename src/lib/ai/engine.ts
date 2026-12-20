@@ -19,7 +19,7 @@ export function detectAiProvider(): { id: AiProviderId; label: string } {
   if (process.env.GEMINI_API_KEY) {
     return {
       id: "gemini",
-      label: `Gemini · ${process.env.GEMINI_MODEL || "gemini-2.0-flash"}`,
+      label: `Gemini · ${process.env.GEMINI_MODEL || "gemini-2.5-flash"}`,
     };
   }
   return {
@@ -255,7 +255,7 @@ async function streamFromGemini(
 ): Promise<boolean> {
   const apiKey = process.env.GEMINI_API_KEY;
   if (!apiKey) return false;
-  const model = process.env.GEMINI_MODEL || "gemini-2.0-flash";
+  const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
   const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse&key=${apiKey}`;
 
   const contents = messages.map((m) => ({
@@ -409,6 +409,43 @@ export async function generateExecutiveInsight(options: {
           choices?: Array<{ message?: { content?: string } }>;
         };
         const raw = data.choices?.[0]?.message?.content;
+        if (raw) {
+          const parsed = JSON.parse(raw) as { headline?: string; bullets?: string[] };
+          if (parsed.headline && Array.isArray(parsed.bullets) && parsed.bullets.length > 0) {
+            return {
+              headline: parsed.headline,
+              bullets: parsed.bullets.slice(0, 3),
+              provider: provider.label,
+              generatedAt: new Date().toISOString(),
+            };
+          }
+        }
+      }
+    } catch {
+      // Fall back to deterministic insight below
+    }
+  }
+
+  if (provider.id === "gemini" && process.env.GEMINI_API_KEY) {
+    try {
+      const model = process.env.GEMINI_MODEL || "gemini-2.5-flash";
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${process.env.GEMINI_API_KEY}`;
+      const res = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          contents: [{ role: "user", parts: [{ text: buildExecutiveInsightPrompt(context) }] }],
+          generationConfig: {
+            temperature: 0.25,
+            responseMimeType: "application/json",
+          },
+        }),
+      });
+      if (res.ok) {
+        const data = (await res.json()) as {
+          candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+        };
+        const raw = data.candidates?.[0]?.content?.parts?.[0]?.text;
         if (raw) {
           const parsed = JSON.parse(raw) as { headline?: string; bullets?: string[] };
           if (parsed.headline && Array.isArray(parsed.bullets) && parsed.bullets.length > 0) {
